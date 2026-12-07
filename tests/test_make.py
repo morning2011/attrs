@@ -1381,6 +1381,200 @@ class TestKeywordOnlyAttributes:
         assert fs["c_t"].kw_only is True
         assert fs["c_f"].kw_only is False
 
+    def test_inherited_positional_params_keep_binding_with_new_kw_only_field(
+        self,
+    ):
+        """
+        Upgrading a request model by adding mandatory business information
+        as a keyword-only attribute in a subclass must not change how
+        existing positional calls bind to the inherited parameters.
+
+        A successfully generated signature is not enough: the positional
+        values must still land on the original attributes, so two
+        same-typed inherited fields with distinct values are used to catch
+        any rebinding or reordering.
+        """
+
+        @attr.s
+        class Request:
+            endpoint = attr.ib()
+            payload = attr.ib()
+
+        @attr.s
+        class UpgradedRequest(Request):
+            api_version = attr.ib(kw_only=True)
+
+        req = UpgradedRequest("/v1/users", "data", api_version=2)
+
+        assert req.endpoint == "/v1/users"
+        assert req.payload == "data"
+        assert req.api_version == 2
+
+        # The public contract: inherited parameters stay positional, only
+        # the new information is keyword-only.
+        params = inspect.signature(UpgradedRequest).parameters
+
+        assert (
+            params["endpoint"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        )
+        assert (
+            params["payload"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        )
+        assert params["api_version"].kind is inspect.Parameter.KEYWORD_ONLY
+
+        # The base request's own constructor is untouched by the upgrade.
+        base_req = Request("/v1/users", "data")
+
+        assert base_req.endpoint == "/v1/users"
+        assert base_req.payload == "data"
+
+    def test_new_mandatory_kw_only_field_after_inherited_default(self):
+        """
+        A subclass may add a mandatory keyword-only attribute even when an
+        inherited attribute has a default; old positional call styles keep
+        their meaning.
+        """
+
+        @attr.s
+        class Request:
+            endpoint = attr.ib()
+            retries = attr.ib(default=3)
+
+        @attr.s
+        class UpgradedRequest(Request):
+            api_version = attr.ib(kw_only=True)
+
+        req = UpgradedRequest("/v1", api_version=2)
+
+        assert req.endpoint == "/v1"
+        assert req.retries == 3
+        assert req.api_version == 2
+
+        req = UpgradedRequest("/v1", 5, api_version=2)
+
+        assert req.endpoint == "/v1"
+        assert req.retries == 5
+        assert req.api_version == 2
+
+    def test_new_mandatory_info_must_be_supplied_by_caller(self):
+        """
+        The new business information has no default to fall back to:
+        omitting it raises TypeError, and the attribute is really filled
+        from the call site.
+        """
+
+        @attr.s
+        class Request:
+            endpoint = attr.ib()
+
+        @attr.s
+        class UpgradedRequest(Request):
+            api_version = attr.ib(kw_only=True)
+
+        assert (
+            fields_dict(UpgradedRequest)["api_version"].default is attr.NOTHING
+        )
+
+        with pytest.raises(TypeError) as e:
+            UpgradedRequest("/v1")
+
+        assert (
+            "missing 1 required keyword-only argument: 'api_version'"
+        ) in e.value.args[0]
+
+        req = UpgradedRequest("/v1", api_version=2)
+
+        assert req.api_version == 2
+
+    def test_new_kw_only_field_rejects_positional_passing(self):
+        """
+        The new information cannot be passed positionally: an extra
+        positional argument must fail loudly instead of silently rebinding
+        the inherited parameters.
+        """
+
+        @attr.s
+        class Request:
+            endpoint = attr.ib()
+            payload = attr.ib()
+
+        @attr.s
+        class UpgradedRequest(Request):
+            api_version = attr.ib(kw_only=True)
+
+        with pytest.raises(TypeError) as e:
+            UpgradedRequest("/v1", "data", 2)
+
+        assert "positional" in e.value.args[0]
+
+    def test_class_level_kw_only_scoped_to_new_fields_by_default(self):
+        """
+        With the default class-level keyword-only policy
+        (`force_kw_only=False`, as in `attrs.define`), only the subclass's
+        own attributes become keyword-only: the impact of the upgrade is
+        limited to the new request part and old positional calls keep
+        working.
+        """
+
+        @attr.s
+        class Request:
+            endpoint = attr.ib()
+            payload = attr.ib()
+
+        @attrs.define(kw_only=True)
+        class UpgradedRequest(Request):
+            api_version = attr.field()
+
+        @attr.s(kw_only=True, force_kw_only=False)
+        class OldStyleUpgradedRequest(Request):
+            api_version = attr.ib()
+
+        for cls in (UpgradedRequest, OldStyleUpgradedRequest):
+            fs = fields_dict(cls)
+
+            assert fs["endpoint"].kw_only is False
+            assert fs["payload"].kw_only is False
+            assert fs["api_version"].kw_only is True
+
+            req = cls("/v1", "data", api_version=2)
+
+            assert req.endpoint == "/v1"
+            assert req.payload == "data"
+            assert req.api_version == 2
+
+    def test_class_level_force_kw_only_changes_inherited_params(self):
+        """
+        With `attr.s(kw_only=True)` (`force_kw_only=True`), the keyword-only
+        policy is forced onto inherited attributes too: the impact is NOT
+        limited to the new request part — old positional calls break and
+        the inherited parameters must be passed by keyword.
+        """
+
+        @attr.s
+        class Request:
+            endpoint = attr.ib()
+            payload = attr.ib()
+
+        @attr.s(kw_only=True)
+        class UpgradedRequest(Request):
+            api_version = attr.ib()
+
+        fs = fields_dict(UpgradedRequest)
+
+        assert fs["endpoint"].kw_only is True
+        assert fs["payload"].kw_only is True
+        assert fs["api_version"].kw_only is True
+
+        # The old positional call style no longer binds.
+        with pytest.raises(TypeError):
+            UpgradedRequest("/v1", "data", api_version=2)
+
+        req = UpgradedRequest(endpoint="/v1", payload="data", api_version=2)
+
+        assert req.endpoint == "/v1"
+        assert req.payload == "data"
+        assert req.api_version == 2
+
 
 @attr.s
 class GC:
