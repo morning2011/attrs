@@ -1,0 +1,28 @@
+########## NaiveOrderRequest.__init__ ##########
+def __init__(self, product_id, quantity, discount=attr_dict['discount'].default, price_book=NOTHING, unit_price=attr_dict['unit_price'].default):
+    _setattr = _cached_setattr_get(self)
+    _setattr('product_id', product_id)
+    _setattr('quantity', __attr_converter_quantity(quantity))
+    _setattr('discount', __attr_converter_discount(discount))
+    if price_book is not NOTHING:
+        _setattr('price_book', price_book)
+    else:
+        _setattr('price_book', __attr_factory_price_book())
+    _setattr('unit_price', unit_price)
+    _setattr('amount', __attr_factory_amount(self))
+    if _config._run_validators is True:
+        __attr_validator_discount(self, __attr_discount, self.discount)
+        __attr_validator_unit_price(self, __attr_unit_price, self.unit_price)
+    self.__attrs_post_init__()
+
+########## OrderRequest.__init__ ##########
+def __init__(self, product_id, quantity, discount=attr_dict['discount'].default, unit_price=attr_dict['unit_price'].default):
+    _setattr = _cached_setattr_get(self)
+    _setattr('product_id', product_id)
+    _setattr('quantity', __attr_converter_quantity(quantity))
+    _setattr('discount', __attr_converter_discount(discount))
+    _setattr('unit_price', unit_price)
+    if _config._run_validators is True:
+        __attr_validator_discount(self, __attr_discount, self.discount)
+        __attr_validator_unit_price(self, __attr_unit_price, self.unit_price)
+    self.__attrs_post_init__()

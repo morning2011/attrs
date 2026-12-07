@@ -1,0 +1,137 @@
+Python 3.12.3
+attrs 包路径: /srv/fb2/morning2011/0248-attrs-1-9d1623ea/src/attr/__init__.py
+==============================================================================
+S1 朴素默认值：自动金额在字段循环中冻结，post_init 修正数量后失配
+==============================================================================
+构造轨迹（TRACE）：
+  [post_init] 业务修正开始
+  [post_init] 数量修正 3.4 -> 5
+  [post_init] 修正结束；amount 未重算，当前值=34.00，而按最终数量应为 50.00
+依赖日志：
+  [依赖] DefaultPriceBook 由 Factory 创建（每次构造一个新实例）
+计算日志：
+  [金额计算] Factory(takes_self=True) 执行：quantity=3.4(Decimal), discount=0, 取价=默认价目表(10.00)
+价格校验日志：
+  [原价格校验] unit_price=None 进入校验
+最终对象: NaiveOrderRequest(product_id='SKU-1', quantity=Decimal('5'), discount=Decimal('0'), price_book=DefaultPriceBook(list_price=Decimal('10.00')), unit_price=None, amount=Decimal('34.00'))
+存储的 amount            = 34.00
+按最终 quantity=5 重算应为 = 50.00
+一致？ False  ->  STALE 失配（默认值不能保证一致性）
+S1 结论：amount 的默认 Factory 在阶段 1 读取的是【转换后、修正前】的数量；
+        post_init 的修正发生在它之后，默认值机制没有任何失效/重算钩子。
+
+==============================================================================
+S2 显式价格：原校验时点、校验失败时已发生计算、部分对象逃逸
+==============================================================================
+2a 合法显式单价 12.50，quantity='2.4'：
+  [原价格校验] unit_price=Decimal('12.50') 进入校验
+  [原价格校验] 通过
+  [金额计算] Factory(takes_self=True) 执行：quantity=2.4(Decimal), discount=0, 取价=显式单价(12.50)
+  [post_init] 业务修正开始
+  [post_init] 数量修正 2.4 -> 5
+  [post_init] 修正结束；amount 未重算，当前值=30.00，而按最终数量应为 62.50
+  存储 amount=30.00；最终数量=5 下应为 62.50；一致？False
+
+2b 非法显式单价 -1.00（触发原校验规则）：
+  构造抛出 ValueError: unit_price 必须为正数，收到 -1.00
+  调用方局部变量 bad 的绑定状态: UNBOUND
+  失败前已经发生的计算/依赖/校验痕迹：
+  [依赖] DefaultPriceBook 由 Factory 创建（每次构造一个新实例）
+  [金额计算] Factory(takes_self=True) 执行：quantity=2(Decimal), discount=0, 取价=显式单价(-1.00)
+  [原价格校验] unit_price=Decimal('-1.00') 进入校验
+  post_init 轨迹条数 = 0（0 表示 post_init 根本没有执行）
+  -> 异常不回滚任何已执行的 Factory/计算/副作用；被丢弃的只是这个实例。
+
+2c post_init 先注册 self 再抛错：部分构造对象从注册表逃逸
+  构造抛出 RuntimeError: 业务修正失败：商品 SKU-9 不支持该修正规则
+  注册表长度 = 1；逃逸对象 = EscapingOrder(product_id='SKU-9', quantity=Decimal('3'), amount=Decimal('30.00'))
+  逃逸对象可见 amount=30.00、quantity=3
+  -> “构造失败 = 外部完全看不到对象”并不成立：任何在异常前捕获 self 的
+     路径（注册表、validator/converter 闭包、事件发布）都能拿到半成品。
+
+==============================================================================
+S3 依赖实例默认值：普通实例默认值是【类级共享对象】，Factory 才每实例新建
+==============================================================================
+SharedBook() 两次构造：o1.cache is o2.cache -> True
+  o2.cache 看到 o1 写入的内容: {'SKU-1': Decimal('10')}
+Factory(dict) 两次构造：f1.cache is f2.cache -> False；f2.cache = {}
+字段默认值直接给依赖实例：a.book is b.book -> True
+  修改 a.book.list_price=99 后，b.book.list_price = 99
+字段默认值用 Factory 造依赖：c.book is d.book -> False；各自 list_price=10/10
+
+==============================================================================
+S4 takes_self Factory 只能看到【已按声明顺序赋值】的字段
+==============================================================================
+  amount 声明在 quantity 之前 -> 构造直接失败: AttributeError: 'AmountFirst' object has no attribute 'quantity'
+  对照：把 quantity 声明在 amount 之前（或把计算移到 post_init/结算阶段）即可读。
+  -> 默认值计算对实例状态的可见性是“部分初始化”的，顺序耦合且无依赖声明。
+
+==============================================================================
+S5 模式 A：修正全部完成后，在 __attrs_post_init__ 末尾重算金额
+==============================================================================
+  自动价: OrderV2(product_id='SKU-1', quantity=Decimal('5'), discount=Decimal('0'), price_book=DefaultPriceBook(list_price=Decimal('10.00')), unit_price=None, amount=Decimal('50.00'))
+    最终 quantity=5, amount=50.00, 重算=50.00, 一致=True
+  显式价: OrderV2(product_id='SKU-1', quantity=Decimal('5'), discount=Decimal('0'), price_book=DefaultPriceBook(list_price=Decimal('10.00')), unit_price=Decimal('12.50'), amount=Decimal('62.50'))
+    最终 quantity=5, amount=62.50, 重算=62.50, 一致=True
+  amount 一致性 validator 的调用记录：
+    amount 校验在阶段2以 None 先跑一次（跳过）
+    amount 校验(赋值钩子)：value=50.00 vs 最终重算=50.00，通过
+    amount 校验在阶段2以 None 先跑一次（跳过）
+    amount 校验(赋值钩子)：value=62.50 vs 最终重算=62.50，通过
+  S5 结论：只要重算发生在【所有修正之后】，金额即可与最终数量闭环；
+        但结算逻辑被塞进构造函数，且依赖仍是字段默认值（见 S7 的更优划分）。
+
+==============================================================================
+S6 @define 与 @attr.s 的关键差异：post_init 里赋值是否重跑 converter/validator
+==============================================================================
+  [define] 构造成功: quantity=5, amount=50.00
+  [define] 调用计数: {'q_conv': 2, 'q_val': 2, 'amt_val': 2}
+  [define] post_init 的普通赋值经由生成的 __setattr__ -> pipe(convert, validate)，修正值被重新转换/校验，
+           amount 赋值时一致性 validator 以【最终数量】再跑一次并通过。
+  [attr.s] 构造成功: quantity=5, amount=50.00
+  [attr.s] 调用计数: {'q_conv': 1, 'q_val': 1, 'amt_val': 1}
+  [attr.s] @attr.s 默认 on_setattr=None：init 内联转换一次、阶段2校验一次；post_init 中的赋值是普通属性赋值，
+           不重跑 converter/validator；amount 的一致性规则从未对最终值执行。
+  注意：两种风格下，生成 __init__ 的字段赋值本身都用 object.__setattr__ 旁路
+        on_setattr 钩子（转换由 init 脚本内联、校验由阶段2统一执行）。
+
+==============================================================================
+S7 模式 B：构造（输入+校验+本地修正）与结算（依赖解析+金额+不变量）分离
+==============================================================================
+  自动路径请求（构造后）: OrderRequest(product_id='SKU-1', quantity=Decimal('5'), discount=Decimal('0'), unit_price=None)
+  请求对象是否持有定价依赖字段? False
+  用默认价目表结算: OrderQuote(product_id='SKU-1', quantity_final=Decimal('5'), discount=Decimal('0'), unit_price_effective=Decimal('10.00'), amount=Decimal('50.00'), price_source='catalog', pricing_dependency='default-catalog')
+  同一请求换合同价目表结算: amount=40.00 (依赖=contract-catalog, source=catalog)
+  显式价格路径结算: OrderQuote(product_id='SKU-1', quantity_final=Decimal('5'), discount=Decimal('0'), unit_price_effective=Decimal('12.50'), amount=Decimal('62.50'), price_source='explicit', pricing_dependency='default-catalog')
+  显式价格原校验仍在构造期生效: unit_price 最多保留两位小数，收到 0.011
+  结算期依赖失败: 定价服务超时（模拟 I/O 依赖失败）（pricing 调用次数=1）
+  结算失败后请求对象仍有效: OrderRequest(product_id='SKU-X', quantity=Decimal('10'), discount=Decimal('0'), unit_price=None)
+  换备用价目表重试成功: amount=100.00, source=catalog
+  结算产物 frozen，不可篡改: FrozenInstanceError
+  S7 结论：默认值只承担纯本地兜底；真正随环境/合同/远程状态变化的定价依赖
+        在 settle 阶段显式注入，金额时点晚于全部修正，失败边界清晰。
+
+==============================================================================
+S8 生成的 __init__ 源码（inspect.getsource，对应文档行号分析）
+==============================================================================
+def __init__(self, product_id, quantity, discount=attr_dict['discount'].default, price_book=NOTHING, unit_price=attr_dict['unit_price'].default):
+    _setattr = _cached_setattr_get(self)
+    _setattr('product_id', product_id)
+    _setattr('quantity', __attr_converter_quantity(quantity))
+    _setattr('discount', __attr_converter_discount(discount))
+    if price_book is not NOTHING:
+        _setattr('price_book', price_book)
+    else:
+        _setattr('price_book', __attr_factory_price_book())
+    _setattr('unit_price', unit_price)
+    _setattr('amount', __attr_factory_amount(self))
+    if _config._run_validators is True:
+        __attr_validator_discount(self, __attr_discount, self.discount)
+        __attr_validator_unit_price(self, __attr_unit_price, self.unit_price)
+    self.__attrs_post_init__()
+
+[已写入 /srv/fb2/morning2011/0248-attrs-1-9d1623ea/order-pricing-analysis/generated-init.txt]
+
+==============================================================================
+全部探针断言通过。
+==============================================================================
